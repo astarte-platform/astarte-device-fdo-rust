@@ -147,7 +147,7 @@ impl Address {
     }
 }
 
-const ASTARTE_MOD_PATH: &str = "astarte.mod.cbor";
+pub(crate) const ASTARTE_MOD_PATH: &str = "astarte.mod.cbor";
 
 /// TO2 protocol
 pub struct To2<'a, D, S> {

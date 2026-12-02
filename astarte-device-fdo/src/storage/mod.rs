@@ -61,6 +61,10 @@ pub trait Storage: Send + Sync {
 
     /// Checks if a file exists.
     fn exists(&self, file: &str) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    /// Deletes a file if it exists, returning `true` if the file was removed and `false` if it did
+    /// not exist.
+    fn delete(&self, file: &str) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
 /// File storage to use for the protocol
@@ -171,5 +175,52 @@ impl Storage for FileStorage {
 
                 Error::new(ErrorKind::Io, "couldn't stat to file")
             })
+    }
+
+    #[instrument(skip(self))]
+    async fn delete(&self, file: &str) -> Result<bool, Error> {
+        match tokio::fs::remove_file(self.dir.join(file)).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => {
+                error!(error = %err, "couldn't delete file");
+
+                Err(Error::new(ErrorKind::Io, "couldn't delete file"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    async fn temp_storage() -> (PathBuf, FileStorage) {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "astarte-device-fdo-storage-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let storage = FileStorage::open(dir.clone()).await.unwrap();
+        (dir, storage)
+    }
+
+    #[tokio::test]
+    async fn delete_existing_and_missing_file() {
+        let (dir, storage) = temp_storage().await;
+
+        storage.write("test.bin", b"hello").await.unwrap();
+        assert!(storage.exists("test.bin").await.unwrap());
+
+        assert!(storage.delete("test.bin").await.unwrap());
+        assert!(!storage.exists("test.bin").await.unwrap());
+        assert!(!storage.delete("test.bin").await.unwrap());
+
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 }
