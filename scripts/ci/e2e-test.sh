@@ -92,8 +92,11 @@ mf_info=$(printf '[
   }
 ]' "$RENDEZVOUS_HOST")
 
-./scripts/common/try-curl.sh -X POST 'http://localhost:8038/api/v1/rvinfo' --json "$mf_info" ||
+if ! curl --retry 15 --retry-delay 5 --location --retry-connrefused --fail-with-body 'http://localhost:8038/api/v1/rvinfo'; then
+    ./scripts/common/try-curl.sh -X POST 'http://localhost:8038/api/v1/rvinfo' --json "$mf_info"
+else
     ./scripts/common/try-curl.sh -X PUT 'http://localhost:8038/api/v1/rvinfo' --json "$mf_info"
+fi
 
 ###
 # DI part of the protocol
