@@ -171,6 +171,8 @@ enum Operation {
     },
     /// View the stored files.
     View,
+    /// Resets the Astarte module data and re-enables FDO enrollment.
+    FactoryReset,
 }
 
 impl Operation {
@@ -282,6 +284,11 @@ impl Operation {
 
                     to2.done(ctx).await?;
                 }
+            }
+            Operation::FactoryReset => {
+                ctx.factory_reset().await?;
+
+                info!("factory reset completed");
             }
         }
 
@@ -401,4 +408,41 @@ async fn main() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn verify_cli() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parse_plain_fs_factory_reset() {
+        let cli = Cli::try_parse_from(["fdo-cli", "plain-fs", "factory-reset"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::PlainFs {
+                proto: Operation::FactoryReset,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(all(feature = "tpm", target_os = "linux"))]
+    #[test]
+    fn parse_use_tpm_factory_reset() {
+        let cli = Cli::try_parse_from(["fdo-cli", "use-tpm", "factory-reset"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::UseTpm {
+                proto: Operation::FactoryReset,
+                ..
+            }
+        ));
+    }
 }
