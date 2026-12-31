@@ -173,6 +173,11 @@ pub(crate) struct EncryptedClient {
 }
 
 impl EncryptedClient {
+    /// Sends an error message, which is not encrypted.
+    pub(crate) async fn send_err(&mut self, err_msg: &ErrorMessage<'_>) -> Result<(), Error> {
+        self.inner.send_err(err_msg).await
+    }
+
     pub(crate) async fn send_plain<C, M>(&mut self, msg: &M) -> Result<M::Response<'static>, Error>
     where
         M: ClientMessage,
