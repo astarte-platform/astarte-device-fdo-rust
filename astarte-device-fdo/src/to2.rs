@@ -49,8 +49,8 @@ use astarte_fdo_protocol::v101::to2::prove_device::ProveDevice;
 use astarte_fdo_protocol::v101::to2::prove_ov_hdr::{
     ProveOvHdr, PvOvHdrPayload, PvOvHdrUnprotected,
 };
-use astarte_fdo_protocol::v101::to2::setup_device::SetupDevicePayload;
-use astarte_fdo_protocol::v101::{Message, NonceTo2ProveDv, NonceTo2ProveOv};
+use astarte_fdo_protocol::v101::to2::setup_device::{SetupDevice, SetupDevicePayload};
+use astarte_fdo_protocol::v101::{Message, Msgtype, NonceTo2ProveDv, NonceTo2ProveOv};
 use astarte_fdo_protocol::v101::{NonceTo2SetupDv, TransportProtocol};
 use coset::HeaderBuilder;
 use coset::iana::EnumI64;
@@ -147,7 +147,53 @@ impl Address {
     }
 }
 
-const ASTARTE_MOD_PATH: &str = "astarte.mod.cbor";
+pub(crate) const ASTARTE_MOD_PATH: &str = "astarte.mod.cbor";
+
+/// Creates an error message for the previous message received from the owner.
+fn error_message(code: ErrorCode, prev_msg: Msgtype, msg: &'static str) -> ErrorMessage<'static> {
+    // TODO improve timestamp
+    let system_time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    ErrorMessage::new(
+        code,
+        prev_msg as u8,
+        msg.into(),
+        // Make go server client happy
+        Some(Timestamp::TimeT(system_time)),
+        None,
+    )
+}
+
+/// Compares two public keys by key material, ignoring how they are encoded.
+///
+/// Keys with an unsupported encoding are never equal.
+fn same_key(a: &PublicKey<'_>, b: &PublicKey<'_>) -> bool {
+    match (a.key(), b.key()) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Header of the Ownership Voucher that will replace the current one.
+///
+/// The owner creates it with the values sent in TO2.SetupDevice, the other fields are unchanged from
+/// the TO2.ProveOVHdr.OVHeader. The replacement HMAC must be calculated on this header.
+fn replacement_ov_header(
+    previous: &OvHeader<'static>,
+    payload: &SetupDevicePayload<'static>,
+) -> OvHeader<'static> {
+    OvHeader {
+        ovh_prot_ver: previous.ovh_prot_ver,
+        ov_guid: payload.guid(),
+        ov_rv_info: payload.rendezvous_info().clone(),
+        ov_device_info: previous.ov_device_info.clone(),
+        ov_pub_key: payload.ow_pubkey().clone(),
+        ov_dev_cert_chain_hash: previous.ov_dev_cert_chain_hash.clone(),
+    }
+}
 
 /// TO2 protocol
 pub struct To2<'a, D, S> {
@@ -235,20 +281,18 @@ impl<'a, D> To2<'a, D, Hello> {
             })
     }
 
-    async fn hello<C, S>(&self, ctx: &mut Ctx<'_, C, S>) -> Result<HelloDevice<'static>, Error>
+    fn hello<C, S>(&self, ctx: &mut Ctx<'_, C, S>, nonce: NonceTo2ProveOv) -> HelloDevice<'static>
     where
         C: Crypto,
     {
-        let nonce = ctx.crypto.create_nonce().map(NonceTo2ProveOv)?;
-
-        Ok(HelloDevice::new(
+        HelloDevice::new(
             MAX_DEVICE_MESSAGE_SIZE,
             self.device_creds.dc_guid,
             nonce,
             ctx.crypto.kex_suit(),
             ctx.crypto.cipher_suite().to_i64(),
             EASigInfo(SigInfo::new(ctx.crypto.sign_info_type())),
-        ))
+        )
     }
 
     async fn run<C, S>(self, ctx: &mut Ctx<'_, C, S>) -> Result<To2<'a, D, Prove>, Error>
@@ -258,7 +302,7 @@ impl<'a, D> To2<'a, D, Hello> {
         for addr in &self.state.addresses {
             match addr {
                 Address::Http(url) => match self.http(ctx, url).await {
-                    Ok((hello_device, hdr, client)) => {
+                    Ok((hello_device, nonce_to2_prove_ov, hdr, client)) => {
                         return Ok(To2 {
                             device_creds: self.device_creds,
                             sn: self.sn,
@@ -266,6 +310,7 @@ impl<'a, D> To2<'a, D, Hello> {
                             enable_credential_reuse: self.enable_credential_reuse,
                             state: Prove {
                                 hello_device,
+                                nonce_to2_prove_ov,
                                 rv: self.state.rv,
                                 hdr,
                                 client,
@@ -289,24 +334,34 @@ impl<'a, D> To2<'a, D, Hello> {
         &self,
         ctx: &mut Ctx<'_, C, S>,
         base_url: &Url,
-    ) -> Result<(HelloDevice<'static>, ProveOvHdr, AuthClient), Error>
+    ) -> Result<
+        (
+            HelloDevice<'static>,
+            NonceTo2ProveOv,
+            ProveOvHdr,
+            AuthClient,
+        ),
+        Error,
+    >
     where
         C: Crypto,
     {
         let mut client = InitialClient::create(base_url.clone(), ctx.tls.clone())?;
 
-        let hello = self.hello(ctx).await?;
+        let nonce = ctx.crypto.create_nonce().map(NonceTo2ProveOv)?;
+        let hello = self.hello(ctx, nonce);
 
         let (pv_ov, auth) = client.send(&hello).await?;
 
         info!("To2.HelloDevice sent");
 
-        Ok((hello, pv_ov, client.into_session(auth)))
+        Ok((hello, nonce, pv_ov, client.into_session(auth)))
     }
 }
 
 struct Prove {
     hello_device: HelloDevice<'static>,
+    nonce_to2_prove_ov: NonceTo2ProveOv,
     rv: RvRedirect,
     hdr: ProveOvHdr,
     client: AuthClient,
@@ -360,25 +415,22 @@ impl<'a, D> To2<'a, D, Prove> {
             .inspect_err(|_| error!("couldn't verify hello device hash"));
 
         if let Err(err) = res {
-            // TODO improve timestamp
-            let system_time = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let timestamp = Timestamp::TimeT(system_time);
-
-            let err_msg = ErrorMessage::new(
+            let err_msg = error_message(
                 ErrorCode::MessageBodyError,
-                ProveOvHdr::MSG_TYPE as u8,
-                "failed to validate HelloDevice hash".into(),
-                // Make go server client happy
-                Some(timestamp),
-                None,
+                ProveOvHdr::MSG_TYPE,
+                "failed to validate HelloDevice hash",
             );
 
             self.state.client.send_err(&err_msg).await?;
 
             return Err(err);
+        }
+
+        if payload.nonce_to2_prove_ov != self.state.nonce_to2_prove_ov {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "mismatched prove ownership voucher nonce",
+            ));
         }
 
         info!("To2.ProveOvHdr HelloDevice verified");
@@ -419,12 +471,14 @@ struct VerifyChain {
 }
 
 impl<'a, D> To2<'a, D, VerifyChain> {
-    async fn run<C, S>(mut self, ctx: &mut Ctx<'_, C, S>) -> Result<To2<'a, D, ProveDv>, Error>
+    async fn run<C, S>(mut self, _ctx: &mut Ctx<'_, C, S>) -> Result<To2<'a, D, ProveDv>, Error>
     where
         C: Crypto,
     {
         let num_ov_entries = self.state.payload.num_ov_entries;
 
+        // The spec allows zero entries (section 5.5.3), but the Rendezvous Server must refuse those
+        // vouchers. They could only be used with the Rendezvous bypass, which is not implemented.
         if num_ov_entries == 0 {
             return Err(Error::new(
                 ErrorKind::Invalid,
@@ -464,14 +518,24 @@ impl<'a, D> To2<'a, D, VerifyChain> {
 
             debug!(ov_entry_num, "entry received, validating");
 
-            self.validate(ctx, &mut variable, entry)?;
+            if entry.num() != ov_entry_num {
+                error!(
+                    expected = ov_entry_num,
+                    received = entry.num(),
+                    "wrong ov entry received"
+                );
+
+                return Err(Error::new(ErrorKind::Invalid, "mismatched ov entry number"));
+            }
+
+            variable.validate::<C>(entry)?;
 
             info!("To2.OvNextEntry validated");
         }
 
         // 6. If OVEntryNum == TO2.ProveOpHdr.NumOVEntries-1 then verify
         //    TO2.ProveOVHdr.pk == TO2.OVNextEntry.OVNextEntry.OVPubKey
-        if variable.pub_key.key() != self.state.hdr.pubkey().key() {
+        if !same_key(&variable.pub_key, self.state.hdr.pubkey()) {
             debug!(
                 k1 = ?variable.pub_key,
                 k2 = ?self.state.hdr.pubkey(),
@@ -499,63 +563,10 @@ impl<'a, D> To2<'a, D, VerifyChain> {
             },
         })
     }
-
-    /// Validate an ownership voucher entry.
-    ///
-    /// 1. Verify signature TO2.OVNextEntry.OVEntry using variable PubKey
-    /// 2. Verify variable HashHdrInfo matches TO2.OVEntry.OVEHashHdrInfo
-    /// 3. Verify HashPrevEntry matches SHA[TO2.OpNextEntry.OVEntry.OVEPubKey]
-    /// 4. Update variable PubKey to TO2.OVNextEntry.OVEPubKey.OVPubKey
-    /// 5. Update variable HashPrevEntry to SHA[TO2.OpNextEntryPayload]
-    ///
-    /// Last step is done outside
-    #[instrument(skip_all, fields(nbr = entry.num()))]
-    fn validate<C, S>(
-        &self,
-        _ctx: &mut Ctx<'_, C, S>,
-        variables: &mut Variables,
-        entry: OvNextEntry,
-    ) -> Result<(), Error>
-    where
-        C: Crypto,
-    {
-        // 1. Verify signature TO2.OVNextEntry.OVEntry using variable PubKey
-        C::verify_cose_signature(entry.ov_entry().sign(), &variables.pub_key)
-            .inspect_err(|_| error!("coudln't validate ov entry signature"))?;
-        info!("cose signature verified");
-
-        // 2. Verify variable HashHdrInfo matches TO2.OVEntry.OVEHashHdrInfo
-        let entry = entry.take_ov_entry();
-        let payload = entry.try_payload()?;
-
-        C::verify_hash(payload.hdr(), &variables.hash_hdr_info)
-            .inspect_err(|_| error!("couldn't validating hash hdr info"))?;
-        info!("hash hdr info verified");
-
-        // 3. Verify HashPrevEntry matches SHA[TO2.OpNextEntry.OVEntry.OVEPubKey]
-        C::verify_hash(payload.prev(), &variables.hash_prev_entry)
-            .inspect_err(|_| error!("coudln't validate ove pubkey hash"))?;
-        info!("hash prev entry verified");
-
-        // 4. Update variable PubKey to TO2.OVNextEntry.OVEPubKey.OVPubKey
-        variables.pub_key = payload.take_pubkey();
-
-        // 5. Update variable HashPrevEntry to SHA[TO2.OpNextEntryPayload] (this is wrong)
-        // TODO: use the correct hashing of the owner public key
-        // https://github.com/astarte-platform/astarte-device-fdo-rust/issues/34
-        variables.hash_prev_entry.clear();
-        ciborium::into_writer(&entry, &mut variables.hash_prev_entry).map_err(|error| {
-            error!(%error, "couldn't encode ov entry");
-
-            Error::new(ErrorKind::Encode, "ov entry")
-        })?;
-
-        Ok(())
-    }
 }
 
 /// Variables steps:
-/// - **HashPrevEntry** – hash of previous entry. The hash of the previous entry’s OVEntryPayload.
+/// - **HashPrevEntry** – data to hash for the previous entry. It's the whole previous OVEntry.
 ///   For the first entry, the hash is SHA[TO2.ProveOVHdr.OVHeader||TO2.ProveOVHdr.HMac]. The bstr
 ///   wrapping for the OVHeader is not included.
 /// - **PubKey** – public key signed in previous entry (initialize with
@@ -567,6 +578,58 @@ struct Variables<'a> {
     hash_prev_entry: Vec<u8>,
     pub_key: PublicKey<'a>,
     hash_hdr_info: Vec<u8>,
+}
+
+impl Variables<'_> {
+    /// Validate an ownership voucher entry.
+    ///
+    /// 1. Verify signature TO2.OVNextEntry.OVEntry using variable PubKey
+    /// 2. Verify variable HashHdrInfo matches TO2.OVEntry.OVEHashHdrInfo
+    /// 3. Verify variable HashPrevEntry matches TO2.OVEntry.OVEHashPrevEntry
+    /// 4. Update variable PubKey to TO2.OVNextEntry.OVEPubKey.OVPubKey
+    /// 5. Update variable HashPrevEntry to the hash of the whole TO2.OVNextEntry.OVEntry
+    ///
+    /// Last step is done outside
+    #[instrument(skip_all, fields(nbr = entry.num()))]
+    fn validate<C>(&mut self, entry: OvNextEntry) -> Result<(), Error>
+    where
+        C: Crypto,
+    {
+        // 1. Verify signature TO2.OVNextEntry.OVEntry using variable PubKey
+        C::verify_cose_signature(entry.ov_entry().sign(), &self.pub_key)
+            .inspect_err(|_| error!("coudln't validate ov entry signature"))?;
+        info!("cose signature verified");
+
+        // 2. Verify variable HashHdrInfo matches TO2.OVEntry.OVEHashHdrInfo
+        let entry = entry.take_ov_entry();
+        let payload = entry.try_payload()?;
+
+        C::verify_hash(payload.hdr(), &self.hash_hdr_info)
+            .inspect_err(|_| error!("couldn't validate hash hdr info"))?;
+        info!("hash hdr info verified");
+
+        // 3. Verify variable HashPrevEntry matches TO2.OVEntry.OVEHashPrevEntry
+        C::verify_hash(payload.prev(), &self.hash_prev_entry)
+            .inspect_err(|_| error!("couldn't validate previous entry hash"))?;
+        info!("hash prev entry verified");
+
+        // 4. Update variable PubKey to TO2.OVNextEntry.OVEPubKey.OVPubKey
+        self.pub_key = payload.take_pubkey();
+
+        // 5. Update variable HashPrevEntry to the hash of the whole entry
+        //
+        // The spec is contradictory: section 5.5.5 uses only the OVEntryPayload, while the voucher
+        // format (sections 3.4.2 and 3.4.3) uses the whole previous entry. We follow the latter,
+        // which is also what the go-fdo implementation does.
+        self.hash_prev_entry.clear();
+        ciborium::into_writer(&entry, &mut self.hash_prev_entry).map_err(|error| {
+            error!(%error, "couldn't encode ov entry");
+
+            Error::new(ErrorKind::Encode, "ov entry")
+        })?;
+
+        Ok(())
+    }
 }
 
 struct ProveDv {
@@ -661,8 +724,6 @@ where
     _marker: PhantomData<C>,
 }
 
-// TODO: check for credential reuse and send CRED_REUSE_ERROR, or actually support credential reuse
-//
 impl<'a, C, D> To2<'a, D, Setup<C>>
 where
     C: Crypto,
@@ -708,10 +769,12 @@ where
 
                 let secret = ctx.crypto.create_hmac_secret().await?;
 
-                let hmac = ctx
-                    .crypto
-                    .hmac(&secret, self.state.ov_header.bytes()?)
-                    .await?;
+                // This must not be the TO2.ProveOVHdr.OVHeader, since the owner will create the new
+                // voucher with the values of the TO2.SetupDevice
+                let ov_header =
+                    CborBstr::new(replacement_ov_header(&self.state.ov_header, &payload));
+
+                let hmac = ctx.crypto.hmac(&secret, ov_header.bytes()?).await?;
                 let hash = self.owner_key_hash(ctx, &payload)?;
 
                 let device_creds = payload.into_credentials(&self.device_creds, secret, hash);
@@ -719,6 +782,16 @@ where
                 (Some(hmac), Some(device_creds))
             }
             (false, true) => {
+                let err_msg = error_message(
+                    ErrorCode::CredReuseError,
+                    SetupDevice::MSG_TYPE,
+                    "credentials reuse is not enabled",
+                );
+
+                if let Err(err) = self.state.client.send_err(&err_msg).await {
+                    error!(error = %err, "couldn't send credentials reuse error");
+                }
+
                 return Err(Error::new(
                     ErrorKind::Invalid,
                     "credentials reuse is not enabled",
@@ -769,7 +842,7 @@ where
     fn is_credential_reuse(&self, payload: &SetupDevicePayload) -> bool {
         payload.guid() == self.device_creds.dc_guid
             && *payload.rendezvous_info() == self.state.ov_header.ov_rv_info
-            && *payload.ow_pubkey() == self.state.ow_pubkey
+            && same_key(payload.ow_pubkey(), &self.state.ow_pubkey)
     }
 }
 
@@ -933,5 +1006,360 @@ impl<'a, D> To2<'a, D, DvDone> {
         info!("To2.Done finished");
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use astarte_fdo_protocol::v101::hash_hmac::HMac;
+    use astarte_fdo_protocol::v101::ownership_voucher::{OvEntry, OvEntryPayload};
+    use astarte_fdo_protocol::v101::public_key::PkType;
+    use astarte_fdo_protocol::v101::rendezvous_info::{
+        RendezvousInfo, RendezvousInstr, RvVariable,
+    };
+    use astarte_fdo_protocol::v101::x509::{CoseX509, X509};
+    use astarte_fdo_protocol::v101::{Guid, Nonce, PROTOCOL_VERSION};
+    use aws_lc_rs::encoding::AsDer;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use coset::{CoseKeyBuilder, CoseSign1Builder};
+    use pretty_assertions::{assert_eq, assert_ne};
+    use serde::Serialize;
+    use serde_bytes::ByteBuf;
+
+    use crate::crypto::software::SoftwareCrypto;
+    use crate::storage::FileStorage;
+    use crate::tests::{temp_storage, test_tls_config};
+
+    use super::*;
+
+    type TestCrypto = SoftwareCrypto<FileStorage>;
+
+    fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        ciborium::into_writer(value, &mut buf).unwrap();
+        buf
+    }
+
+    fn sha256(data: &[u8]) -> Hash<'static> {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
+
+        Hash::with_sha256(Cow::Owned(ByteBuf::from(digest.as_ref()))).unwrap()
+    }
+
+    fn key_pair() -> EcdsaKeyPair {
+        EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap()
+    }
+
+    fn public_key(key: &EcdsaKeyPair) -> PublicKey<'static> {
+        let der = key.public_key().as_der().unwrap();
+
+        PublicKey::with_x509_pub_key(
+            PkType::Secp256R1,
+            Cow::Owned(ByteBuf::from(der.as_ref().to_vec())),
+        )
+    }
+
+    fn rv_info(dev_only: bool) -> RendezvousInfo<'static> {
+        let instr = RendezvousInstr {
+            rv_variable: RvVariable::DevOnly,
+            rv_value: Cow::Owned(ByteBuf::from(encode(&dev_only))),
+        };
+
+        ciborium::from_reader(encode(&vec![vec![instr]]).as_slice()).unwrap()
+    }
+
+    fn ov_header(pub_key: PublicKey<'static>) -> OvHeader<'static> {
+        OvHeader {
+            ovh_prot_ver: PROTOCOL_VERSION,
+            ov_guid: Guid::new([1; 16]),
+            ov_rv_info: rv_info(false),
+            ov_device_info: "fdo-astarte".into(),
+            ov_pub_key: pub_key,
+            ov_dev_cert_chain_hash: Some(sha256(b"chain")),
+        }
+    }
+
+    fn setup_payload(owner2_key: &PublicKey<'static>) -> SetupDevicePayload<'static> {
+        let buf = encode(&(
+            rv_info(true),
+            Guid::new([2; 16]),
+            NonceTo2SetupDv(Nonce::default()),
+            owner2_key,
+        ));
+
+        ciborium::from_reader(buf.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn replacement_header_uses_setup_device_values() {
+        let owner2_key = public_key(&key_pair());
+        let previous = ov_header(public_key(&key_pair()));
+
+        let header = replacement_ov_header(&previous, &setup_payload(&owner2_key));
+
+        let exp = OvHeader {
+            ovh_prot_ver: PROTOCOL_VERSION,
+            ov_guid: Guid::new([2; 16]),
+            ov_rv_info: rv_info(true),
+            ov_device_info: "fdo-astarte".into(),
+            ov_pub_key: owner2_key,
+            ov_dev_cert_chain_hash: Some(sha256(b"chain")),
+        };
+
+        assert_eq!(header, exp);
+        assert_ne!(header, previous);
+    }
+
+    fn sign_entry(
+        signer: &EcdsaKeyPair,
+        prev: &[u8],
+        hdr_info: &[u8],
+        next: PublicKey<'static>,
+    ) -> OvEntry {
+        let payload = encode(&OvEntryPayload {
+            ov_e_hash_prev_entry: sha256(prev),
+            ov_e_hash_hdr_info: sha256(hdr_info),
+            ov_e_extra: None,
+            ov_e_pubkey: next,
+        });
+
+        let sign = CoseSign1Builder::new()
+            .protected(
+                HeaderBuilder::new()
+                    .algorithm(coset::iana::Algorithm::ES256)
+                    .build(),
+            )
+            .payload(payload)
+            .create_signature(&[], |data| {
+                let sign = signer.sign(&SystemRandom::new(), data).unwrap();
+
+                sign.as_ref().to_vec()
+            })
+            .build();
+
+        OvEntry::new(sign)
+    }
+
+    fn next_entry(num: u8, entry: &OvEntry) -> OvNextEntry {
+        let buf = encode(&(num, entry));
+
+        OvNextEntry::decode(&buf).unwrap()
+    }
+
+    #[test]
+    fn validate_chain_hashes_whole_previous_entry() {
+        let (mfg, first, second) = (key_pair(), key_pair(), key_pair());
+        let (hdr, info) = (b"header and hmac", b"guid and info");
+
+        let variables = || Variables {
+            hash_prev_entry: hdr.to_vec(),
+            pub_key: public_key(&mfg),
+            hash_hdr_info: info.to_vec(),
+        };
+
+        let entry_0 = sign_entry(&mfg, hdr, info, public_key(&first));
+
+        let entry_1 = sign_entry(&first, &encode(&entry_0), info, public_key(&second));
+        let mut vars = variables();
+        vars.validate::<TestCrypto>(next_entry(0, &entry_0))
+            .unwrap();
+        vars.validate::<TestCrypto>(next_entry(1, &entry_1))
+            .unwrap();
+        assert!(same_key(&vars.pub_key, &public_key(&second)));
+
+        // Only the payload of the previous entry
+        let payload = entry_0.sign().payload.as_deref().unwrap();
+        let entry_1 = sign_entry(&first, payload, info, public_key(&second));
+        let mut vars = variables();
+        vars.validate::<TestCrypto>(next_entry(0, &entry_0))
+            .unwrap();
+        vars.validate::<TestCrypto>(next_entry(1, &entry_1))
+            .unwrap_err();
+    }
+
+    #[test]
+    fn same_key_ignores_encoding() {
+        let cert_key = rcgen::generate_simple_self_signed(["owner".to_string()]).unwrap();
+        let cert = X509::parse(cert_key.cert.der()).unwrap();
+
+        let x509 = PublicKey::with_x509_pub_key(
+            PkType::Secp256R1,
+            Cow::Owned(ByteBuf::from(cert.key().to_vec())),
+        );
+        let chain = PublicKey::with_x509_certs(PkType::Secp256R1, CoseX509::One(cert));
+
+        assert_ne!(x509, chain);
+        assert!(same_key(&x509, &chain));
+        assert!(!same_key(&x509, &public_key(&key_pair())));
+    }
+
+    #[test]
+    fn same_key_unsupported_is_never_equal() {
+        let cose = CoseKeyBuilder::new_ec2_pub_key(
+            coset::iana::EllipticCurve::P_256,
+            vec![1; 32],
+            vec![2; 32],
+        )
+        .build();
+        let value = coset::AsCborValue::to_cbor_value(cose).unwrap();
+        // SECP256R1 with COSEKEY encoding
+        let buf = encode(&(10, 3, value));
+        let key: PublicKey<'static> = ciborium::from_reader(buf.as_slice()).unwrap();
+
+        assert_eq!(key.key(), None);
+        assert!(!same_key(&key, &key));
+    }
+
+    async fn setup_state(
+        server: &mockito::ServerGuard,
+        header: OvHeader<'static>,
+        owner: &EcdsaKeyPair,
+    ) -> To2<'static, (), Setup<TestCrypto>> {
+        let client =
+            InitialClient::create(server.url().parse().unwrap(), test_tls_config()).unwrap();
+
+        To2 {
+            device_creds: crate::tests::sample_device_creds(true),
+            sn: "sn",
+            enable_credential_reuse: false,
+            service_info: (),
+            state: Setup {
+                ow_pubkey: public_key(owner),
+                ov_header: CborBstr::new(header),
+                nonce_to2_prove_dv: NonceTo2ProveDv(Nonce::default()),
+                nonce_setup_dv: NonceTo2SetupDv(Nonce::default()),
+                prove_dv: ProveDevice::new(CoseSign1Builder::new().payload(Vec::new()).build()),
+                client: client
+                    .into_session("token".parse().unwrap())
+                    .into_encrypted([7; 32].into()),
+                _marker: PhantomData,
+            },
+        }
+    }
+
+    /// Mocks the encrypted TO2.SetupDevice response
+    async fn mock_setup_device(
+        server: &mut mockito::ServerGuard,
+        crypto: &mut TestCrypto,
+        owner2: &EcdsaKeyPair,
+        payload: &SetupDevicePayload<'static>,
+    ) -> mockito::Mock {
+        let sign = CoseSign1Builder::new()
+            .protected(
+                HeaderBuilder::new()
+                    .algorithm(coset::iana::Algorithm::ES256)
+                    .build(),
+            )
+            .payload(encode(payload))
+            .create_signature(&[], |data| {
+                let sign = owner2.sign(&SystemRandom::new(), data).unwrap();
+
+                sign.as_ref().to_vec()
+            })
+            .build();
+        let msg = coset::TaggedCborSerializable::to_tagged_vec(sign).unwrap();
+        let enc = crypto.cose_encrypt(&[7; 32].into(), &msg).unwrap();
+        let body = coset::TaggedCborSerializable::to_tagged_vec(enc).unwrap();
+
+        server
+            .mock("POST", "/fdo/101/msg/64")
+            .with_header("content-type", "application/cbor")
+            .with_header("message-type", "65")
+            .with_header("authorization", "token")
+            .with_body(body)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn setup_device_hmac_is_on_the_replacement_header() {
+        let (dir, mut storage) = temp_storage().await;
+        let mut crypto = SoftwareCrypto::create(storage.clone()).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+
+        let (mfg, owner, owner2) = (key_pair(), key_pair(), key_pair());
+        let previous = ov_header(public_key(&mfg));
+        let payload = setup_payload(&public_key(&owner2));
+
+        let mock = mock_setup_device(&mut server, &mut crypto, &owner2, &payload).await;
+        let to2 = setup_state(&server, previous.clone(), &owner).await;
+
+        let mut ctx = Ctx::new(&mut crypto, &mut storage, test_tls_config());
+        let ready = to2.run(&mut ctx).await.unwrap();
+        mock.assert_async().await;
+
+        let creds = ready.state.credentials.unwrap();
+        let hmac: HMac = ready
+            .state
+            .dv_srv_info_ready
+            .replacement_hmac()
+            .unwrap()
+            .clone();
+
+        // Header created by the owner for the new voucher
+        let new = encode(&(
+            PROTOCOL_VERSION,
+            Guid::new([2; 16]),
+            rv_info(true),
+            "fdo-astarte",
+            public_key(&owner2),
+            Some(sha256(b"chain")),
+        ));
+
+        crypto
+            .verify_hmac(&creds.dc_hmac_secret, &hmac, &new)
+            .await
+            .unwrap();
+        crypto
+            .verify_hmac(&creds.dc_hmac_secret, &hmac, &encode(&previous))
+            .await
+            .unwrap_err();
+        assert_eq!(creds.dc_guid, Guid::new([2; 16]));
+        TestCrypto::verify_hash(&creds.dc_pub_key_hash, &encode(&public_key(&owner2))).unwrap();
+
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_device_sends_cred_reuse_error() {
+        let (dir, mut storage) = temp_storage().await;
+        let mut crypto = SoftwareCrypto::create(storage.clone()).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+
+        let owner = key_pair();
+        let payload = setup_payload(&public_key(&owner));
+        let mut header = ov_header(public_key(&key_pair()));
+        header.ov_guid = payload.guid();
+        header.ov_rv_info = payload.rendezvous_info().clone();
+
+        let _setup = mock_setup_device(&mut server, &mut crypto, &owner, &payload).await;
+        let err_mock = server
+            .mock("POST", "/fdo/101/msg/255")
+            .match_header("authorization", "token")
+            .match_request(|req| {
+                let msg: ErrorMessage =
+                    ciborium::from_reader(req.body().unwrap().as_slice()).unwrap();
+
+                msg.known_code() == Some(ErrorCode::CredReuseError)
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut to2 = setup_state(&server, header, &owner).await;
+        to2.device_creds.dc_guid = payload.guid();
+
+        let mut ctx = Ctx::new(&mut crypto, &mut storage, test_tls_config());
+        let Err(err) = to2.run(&mut ctx).await else {
+            panic!("credentials reuse should be rejected");
+        };
+
+        assert_eq!(*err.kind(), ErrorKind::Invalid);
+        err_mock.assert_async().await;
+
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 }
